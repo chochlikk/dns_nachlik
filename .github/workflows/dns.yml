@@ -20,7 +20,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: '*/5 * * * *'   # TYMCZASOWO: test harmonogramu
+    - cron: '52,57 * * * *'   # TYMCZASOWO: test harmonogramu
 
 permissions:
   contents: read
