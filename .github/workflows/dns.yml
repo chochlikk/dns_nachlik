@@ -1,0 +1,125 @@
+# Potok serwera DNS (BIND) firmy NachlikNet.
+# Na tym etapie: testy (CI). Budowanie i wdrożenia (CD) dochodzą jako kolejne zadania z "needs".
+name: DNS CI/CD
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*.*.*']
+    # Filtr ścieżek dotyczy gałęzi: przepływ rusza tylko przy zmianie konfiguracji BIND,
+    # Dockerfile, .dockerignore, docker-compose.yml lub samych przepływów.
+    paths:
+      - 'bind-config/**'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker-compose.yml'
+      - '.github/workflows/**'
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * 1'   # co poniedziałek o 03:00 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  # --- Testy konfiguracji i stref (macierz: każda kontrola osobno, strefy osobno) ---
+  testy-bind:
+    name: ${{ matrix.nazwa }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nazwa: named-checkconf
+            rodzaj: conf
+          - nazwa: named-checkzone nachlik.lan (strefa prosta)
+            rodzaj: strefa
+            strefa: nachlik.lan
+            plik: db.nachlik.lan
+          - nazwa: named-checkzone 60.168.192.in-addr.arpa (strefa odwrotna)
+            rodzaj: strefa
+            strefa: 60.168.192.in-addr.arpa
+            plik: db.60.168.192
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zbudowanie obrazu testowego
+        run: docker build -t dns-test .
+      - name: Kontrola konfiguracji BIND
+        if: matrix.rodzaj == 'conf'
+        run: docker run --rm dns-test named-checkconf /etc/bind/named.conf
+      - name: Kontrola pliku strefy
+        if: matrix.rodzaj == 'strefa'
+        run: docker run --rm dns-test named-checkzone "${{ matrix.strefa }}" "/etc/bind/${{ matrix.plik }}"
+
+  # --- Kontrola numeru seryjnego SOA: zmieniona strefa musi mieć większy numer ---
+  kontrola-soa:
+    name: Kontrola numeru seryjnego SOA
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Instalacja narzędzi BIND
+        run: sudo apt-get update && sudo apt-get install -y bind9-utils
+      - name: Porównanie numerów seryjnych
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -u
+          case "$EVENT" in
+            pull_request)
+              git fetch origin "$BASE_REF"
+              POROWNAJ="origin/$BASE_REF"
+              ;;
+            push)
+              if [ "$REF_TYPE" = "tag" ]; then
+                echo "Wypchnięcie tagu Git - kontrola pomijana."; exit 0
+              fi
+              if [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+                echo "Pierwszy push nowej gałęzi - kontrola pomijana."; exit 0
+              fi
+              if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                echo "Brak poprzedniego commita ($BEFORE) - kontrola pomijana."; exit 0
+              fi
+              POROWNAJ="$BEFORE"
+              ;;
+            *)
+              echo "Zdarzenie $EVENT - kontrola pomijana."; exit 0
+              ;;
+          esac
+          echo "Porównuję z wersją: $POROWNAJ"
+          BLAD=0
+          for wpis in "nachlik.lan:bind-config/db.nachlik.lan" "60.168.192.in-addr.arpa:bind-config/db.60.168.192"; do
+            strefa="${wpis%%:*}"; plik="${wpis#*:}"
+            if ! git cat-file -e "$POROWNAJ:$plik" 2>/dev/null; then
+              echo "[$strefa] strefa nie istnieje w wersji porównywanej - kontrola pomijana."; continue
+            fi
+            git show "$POROWNAJ:$plik" > /tmp/stara_strefa
+            if cmp -s /tmp/stara_strefa "$plik"; then
+              echo "[$strefa] plik strefy bez zmian."; continue
+            fi
+            stary=$(named-checkzone -o /dev/null "$strefa" /tmp/stara_strefa | sed -n 's/.*loaded serial \([0-9]*\).*/\1/p')
+            nowy=$(named-checkzone -o /dev/null "$strefa" "$plik" | sed -n 's/.*loaded serial \([0-9]*\).*/\1/p')
+            echo "[$strefa] numer seryjny: poprzedni=$stary, obecny=$nowy"
+            if [ "$nowy" -le "$stary" ]; then
+              echo "::error file=$plik::Strefa $strefa zmieniona, a numer seryjny SOA nie został zwiększony ($stary -> $nowy)"
+              BLAD=1
+            else
+              echo "[$strefa] OK - numer seryjny zwiększony."
+            fi
+          done
+          exit $BLAD
+
+  # --- Analiza jakości Dockerfile ---
+  hadolint:
+    name: Analiza Dockerfile (hadolint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
