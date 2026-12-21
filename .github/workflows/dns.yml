@@ -1,5 +1,7 @@
 # Potok serwera DNS (BIND) firmy NachlikNet.
-# Na tym etapie: testy (CI). Budowanie i wdrożenia (CD) dochodzą jako kolejne zadania z "needs".
+# Testy (CI) na runnerach GitHub, potem budowanie obrazu i wdrożenia (CD) powiązane zależnościami "needs".
+# Zadania na self-hosted runnerach (TEST, PROD) uruchamiają się WYŁĄCZNIE dla push do main i schedule
+# (nigdy dla pull_request), bo repozytorium jest publiczne.
 name: DNS CI/CD
 
 on:
@@ -13,6 +15,7 @@ on:
       - 'Dockerfile'
       - '.dockerignore'
       - 'docker-compose.yml'
+      - 'testy/**'
       - '.github/workflows/**'
   pull_request:
     branches: [main]
@@ -123,3 +126,134 @@ jobs:
       - uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: Dockerfile
+
+  # --- Budowanie i publikacja obrazu w Docker Hub (tylko po pozytywnych testach) ---
+  # Uruchamiane dla: push do main, tag Git v*.*.*, harmonogram. Nigdy dla pull_request ani innych gałęzi.
+  buduj:
+    name: Budowanie i publikacja obrazu
+    needs: [testy-bind, kontrola-soa, hadolint]
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag'))
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tagi.outputs.tag }}
+      obraz: ${{ steps.tagi.outputs.obraz }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Wyznaczenie tagów obrazu
+        id: tagi
+        env:
+          LOGIN: ${{ vars.DOCKERHUB_USERNAME }}
+        run: |
+          OBRAZ="$LOGIN/dns_nachlik"
+          TAG="b${{ github.run_number }}-${GITHUB_SHA::7}"
+          TAGI="$OBRAZ:$TAG"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            # Tag wersji wolno nadać tylko commitowi należącemu do gałęzi main
+            git fetch origin main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::Tag $GITHUB_REF_NAME wskazuje commit spoza gałęzi main - tagi wersji nadajemy tylko commitom z main."
+              exit 1
+            fi
+            WERSJA="${GITHUB_REF_NAME#v}"
+            TAGI="$TAGI"$'\n'"$OBRAZ:$WERSJA"
+            echo "wersja=$WERSJA" >> "$GITHUB_OUTPUT"
+          else
+            TAGI="$TAGI"$'\n'"$OBRAZ:latest"
+          fi
+          echo "obraz=$OBRAZ" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          {
+            echo "tagi<<KONIEC"
+            echo "$TAGI"
+            echo "KONIEC"
+          } >> "$GITHUB_OUTPUT"
+          echo "Tag unikalny: $TAG"
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Sprawdzenie, czy obraz o tych tagach już istnieje
+        id: istnieje
+        run: |
+          OBRAZ="${{ steps.tagi.outputs.obraz }}"
+          if [ -n "${{ steps.tagi.outputs.wersja }}" ] && docker manifest inspect "$OBRAZ:${{ steps.tagi.outputs.wersja }}" >/dev/null 2>&1; then
+            echo "::error::Wersja semantyczna ${{ steps.tagi.outputs.wersja }} już istnieje w Docker Hub - ponowna publikacja jest niedozwolona."
+            exit 1
+          fi
+          if docker manifest inspect "$OBRAZ:${{ steps.tagi.outputs.tag }}" >/dev/null 2>&1; then
+            echo "Obraz $OBRAZ:${{ steps.tagi.outputs.tag }} już istnieje (ponowienie przebiegu) - używam go bez ponownej publikacji."
+            echo "istnieje=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "istnieje=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-buildx-action@v3
+        if: steps.istnieje.outputs.istnieje != 'true'
+      - name: Zbudowanie i publikacja obrazu
+        if: steps.istnieje.outputs.istnieje != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.tagi.outputs.tagi }}
+          # Harmonogram: pobranie aktualnego obrazu bazowego i pominięcie cache (poprawki bezpieczeństwa)
+          pull: ${{ github.event_name == 'schedule' }}
+          no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: ${{ github.event_name != 'schedule' && 'type=gha' || '' }}
+          cache-to: ${{ github.event_name != 'schedule' && 'type=gha,mode=max' || '' }}
+      - name: Podsumowanie
+        run: |
+          echo "Obraz do wdrożeń: ${{ steps.tagi.outputs.obraz }}:${{ steps.tagi.outputs.tag }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # --- Wdrożenie na TEST (push do main i harmonogram) ---
+  wdroz-test:
+    name: Wdrożenie na TEST
+    needs: buduj
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: [self-hosted, test_nachlik]
+    environment: Testowe
+    concurrency:
+      group: wdrozenie-testowe
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ needs.buduj.outputs.obraz }}
+      TAG: ${{ needs.buduj.outputs.tag }}
+      DNS_IP: ${{ vars.DNS_IP }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wdrożenie obrazu
+        run: |
+          echo "Wdrażam $OBRAZ:$TAG na TEST"
+          docker compose pull
+          docker compose up -d
+      - name: Test po wdrożeniu
+        run: bash testy/test_po_wdrozeniu.sh
+
+  # --- Wdrożenie na PROD (tylko push do main, po udanym TEST i zatwierdzeniu recenzenta) ---
+  wdroz-prod:
+    name: Wdrożenie na PROD
+    needs: [buduj, wdroz-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, prod_nachlik]
+    environment: Produkcyjne
+    concurrency:
+      group: wdrozenie-produkcyjne
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ needs.buduj.outputs.obraz }}
+      TAG: ${{ needs.buduj.outputs.tag }}
+      DNS_IP: ${{ vars.DNS_IP }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wdrożenie obrazu
+        run: |
+          echo "Wdrażam $OBRAZ:$TAG na PROD"
+          docker compose pull
+          docker compose up -d
+      - name: Test po wdrożeniu
+        run: bash testy/test_po_wdrozeniu.sh
