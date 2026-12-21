@@ -1,0 +1,93 @@
+# Ręczne wdrożenie ISTNIEJĄCEGO obrazu DNS (wycofanie zmian lub promocja obrazu z przebudowy cyklicznej).
+# Nie buduje obrazu ponownie. Sprawdza, że obraz o podanym tagu unikalnym istnieje, wdraża go
+# na wybrane środowisko i wykonuje wspólny test po wdrożeniu.
+#
+# Uwaga: na TEST można wdrożyć dowolny istniejący obraz z tagiem unikalnym. Na PROD należy wdrażać
+# wyłącznie obraz, który wcześniej przeszedł test na TEST (przebieg do wskazania w dokumentacji);
+# wdrożenie na PROD wymaga zatwierdzenia recenzenta środowiska Produkcyjne.
+# Przywrócony obraz może mieć niższy numer seryjny SOA - przy wycofaniu to zamierzony wyjątek.
+name: Ręczne wdrożenie obrazu DNS
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag unikalny istniejącego obrazu (np. b2-d379629)'
+        required: true
+        type: string
+      srodowisko:
+        description: 'Środowisko docelowe'
+        required: true
+        type: choice
+        options:
+          - Testowe
+          - Produkcyjne
+
+permissions:
+  contents: read
+
+jobs:
+  sprawdz-obraz:
+    name: Sprawdzenie, czy obraz istnieje
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sprawdzenie obrazu w Docker Hub
+        env:
+          OBRAZ: ${{ vars.DOCKERHUB_USERNAME }}/dns_nachlik
+          TAG: ${{ inputs.tag }}
+        run: |
+          case "$TAG" in
+            latest) echo "::error::Tag latest nie jest tagiem unikalnym - podaj tag w formacie bNN-skrot."; exit 1 ;;
+          esac
+          if docker manifest inspect "$OBRAZ:$TAG" >/dev/null 2>&1; then
+            echo "Obraz $OBRAZ:$TAG istnieje w Docker Hub."
+          else
+            echo "::error::Obraz $OBRAZ:$TAG nie istnieje w Docker Hub."
+            exit 1
+          fi
+
+  wdroz-test:
+    name: Wdrożenie na TEST
+    needs: sprawdz-obraz
+    if: inputs.srodowisko == 'Testowe' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, test_nachlik]
+    environment: Testowe
+    concurrency:
+      group: wdrozenie-testowe
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ vars.DOCKERHUB_USERNAME }}/dns_nachlik
+      TAG: ${{ inputs.tag }}
+      DNS_IP: ${{ vars.DNS_IP }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wdrożenie obrazu
+        run: |
+          echo "Wdrażam $OBRAZ:$TAG na TEST (ręcznie)"
+          docker compose pull
+          docker compose up -d
+      - name: Test po wdrożeniu
+        run: bash testy/test_po_wdrozeniu.sh
+
+  wdroz-prod:
+    name: Wdrożenie na PROD
+    needs: sprawdz-obraz
+    if: inputs.srodowisko == 'Produkcyjne' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, prod_nachlik]
+    environment: Produkcyjne
+    concurrency:
+      group: wdrozenie-produkcyjne
+      cancel-in-progress: false
+    env:
+      OBRAZ: ${{ vars.DOCKERHUB_USERNAME }}/dns_nachlik
+      TAG: ${{ inputs.tag }}
+      DNS_IP: ${{ vars.DNS_IP }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wdrożenie obrazu
+        run: |
+          echo "Wdrażam $OBRAZ:$TAG na PROD (ręcznie)"
+          docker compose pull
+          docker compose up -d
+      - name: Test po wdrożeniu
+        run: bash testy/test_po_wdrozeniu.sh
