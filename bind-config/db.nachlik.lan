@@ -9,7 +9,7 @@
 ; który przechowuje odpowiedzi w swojej pamięci podręcznej.
 $TTL 300
 @   IN  SOA ns1.nachlik.lan. admin.nachlik.lan. (
-            2026122101 ; Serial
+            2026122102 ; Serial
             3600       ; Refresh
             600        ; Retry
             604800     ; Expire
@@ -19,6 +19,7 @@ $TTL 300
 ;
 ; Serwer DNS (produkcyjny)
 ns1         IN  A       192.168.60.14
+dns         IN  A       192.168.60.14
 ;
 ; Serwery platformy
 jenkins     IN  A       192.168.60.11
