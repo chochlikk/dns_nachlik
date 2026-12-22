@@ -20,7 +20,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    - cron: '3,8,13 * * * *'   # TYMCZASOWO: test harmonogramu
+    - cron: '0 3 * * 1'   # co poniedziałek o 03:00 UTC
 
 permissions:
   contents: read
