@@ -9,7 +9,7 @@
 ; który przechowuje odpowiedzi w swojej pamięci podręcznej.
 $TTL 300
 @   IN  SOA ns1.nachlik.lan. admin.nachlik.lan. (
-            2026122401 ; Serial
+            2026122402 ; Serial
             3600       ; Refresh
             600        ; Retry
             604800     ; Expire
@@ -35,3 +35,4 @@ www-test    IN  A       192.168.60.13
 ;
 ; Nowa usluga
 nowy        IN  A       192.168.60.14
+zepsuty     IN  A       192.168.60.999
