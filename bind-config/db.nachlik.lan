@@ -35,3 +35,4 @@ www-test    IN  A       192.168.60.13
 ;
 ; Nowa usluga
 nowy        IN  A       192.168.60.14
+bezsoa      IN  A       192.168.60.14
